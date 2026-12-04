@@ -1,179 +1,111 @@
 #!/usr/bin/env python3
 """One Emoji for Your Wallet Today.
 
-Writes exactly one emoji -- a hole -- to ``entry.txt``.
+Writes exactly one emoji — a hole (U+1F573 HOLE + U+FE0F VS16) — to
+entry.txt in the output directory, for the make.fun one-liner competition
+"One Emoji for Your Wallet Today".
 
-The hole is the whole joke: the money fell straight through it.
-
-Output contract (the competition gate):
-  * one file, ``entry.txt``, UTF-8, 1-280 characters;
-  * exactly one emoji and nothing else (apart from a trailing newline);
-  * written to the directory named by ``MAKEFUN_OUTPUT_DIR`` when set,
-    otherwise to a local ``out/`` next to this script -- never a
-    cwd-relative path, so the program behaves the same from any cwd.
-
-The write is atomic (temp file + rename in the same directory, fsync
-before the rename) and verified with a read-back check: the bytes on
-disk must equal the bytes we intended to write, and the decoded text
-must pass the same gate validation again.
+Gate: /output/entry.txt, UTF-8, 1-280 chars, not only whitespace,
+exactly one emoji, nothing else.
 """
-
-from __future__ import annotations
 
 import os
 import re
 import sys
 import tempfile
-import unicodedata
-from pathlib import Path
 
-# The entry: HOLE (U+1F573) + VARIATION SELECTOR-16 (U+FE0F),
-# which renders it as an emoji rather than a text glyph.
-EMOJI = "\U0001F573\uFE0F"
+ENTRY = "\U0001F573\uFE0F"  # 🕳️  hole, emoji presentation
 
-OUTPUT_FILENAME = "entry.txt"
-MIN_CHARS = 1
-MAX_CHARS = 280
-
-# Matches a single emoji presentation sequence: a base code point in one
-# of the emoji ranges, optionally followed by VS16, optionally followed
-# by a ZWJ-joined continuation. Kept deliberately narrow: this entry is
-# one fixed emoji, so anything outside this shape is a defect, not art.
-_EMOJI_RE = re.compile(
-    r"^"
-    r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]"
-    r"\uFE0F?"
-    r"(?:\u200D[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]\uFE0F?)*"
-    r"$"
+# Matches a single grapheme-ish emoji unit: an emoji base code point
+# (with optional VS16 / ZWJ sequences). Anything else is rejected.
+_EMOJI_UNIT = re.compile(
+    r"^(?:"
+    r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF]"
+    r"(?:\uFE0F)?"
+    r"(?:\u200D[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF](?:\uFE0F)?)*"
+    r")$"
 )
 
 
-def resolve_output_dir() -> Path:
-    """Return the directory ``entry.txt`` must be written to.
-
-    ``MAKEFUN_OUTPUT_DIR`` wins when it is set to a non-empty value.
-    Otherwise fall back to ``out/`` next to this script (resolved via
-    ``__file__``, never via the current working directory).
-    """
-    env_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
-    if env_dir:
-        path = Path(env_dir).expanduser()
-        if path.exists() and not path.is_dir():
-            raise ValueError(
-                f"MAKEFUN_OUTPUT_DIR={env_dir!r} exists and is not a directory"
-            )
-        return path
-    return Path(__file__).resolve().parent / "out"
-
-
-def build_entry() -> str:
-    """Return the exact entry text: the emoji plus a trailing newline."""
-    return EMOJI + "\n"
-
-
-def count_emojis(text: str) -> int:
-    """Count emoji grapheme clusters in *text* (ignoring whitespace).
-
-    A cluster is one match of the emoji-presentation pattern above.
-    Anything that is not whitespace and not part of such a cluster makes
-    the text invalid, so this returns -1 for such input instead of a
-    misleading count.
-    """
+def count_emojis(text):
+    """Return the number of emojis in text, or -1 for non-emoji content."""
     stripped = text.strip()
     if not stripped:
-        return 0
-    if _EMOJI_RE.match(stripped):
+        return -1
+    if _EMOJI_UNIT.match(stripped):
         return 1
     return -1
 
 
-def validate_entry(text: str) -> None:
-    """Enforce the competition gate; raise ValueError on any violation.
-
-    Checks, in order:
-      1. character-count gate: 1-280 characters (newlines included);
-      2. not only whitespace;
-      3. exactly one emoji and nothing else;
-      4. the emoji is the intended one (a hole, not a lookalike);
-      5. every character is a valid Unicode scalar (no surrogates) so
-         the UTF-8 encode below cannot fail halfway through a write.
-    """
-    if not MIN_CHARS <= len(text) <= MAX_CHARS:
-        raise ValueError(
-            f"entry is {len(text)} chars, outside the {MIN_CHARS}-{MAX_CHARS} gate"
-        )
-    if not text.strip():
-        raise ValueError("entry is only whitespace")
-    emoji_count = count_emojis(text)
-    if emoji_count != 1:
-        raise ValueError(
-            f"entry must contain exactly one emoji, found {emoji_count}"
-        )
-    if text.strip() != EMOJI:
-        raise ValueError(
-            f"entry emoji {text.strip()!r} is not the intended hole {EMOJI!r}"
-        )
-    for char in text:
-        if unicodedata.category(char) == "Cs":
-            raise ValueError(f"entry contains a surrogate character: {char!r}")
+def fail(message):
+    print(f"error: {message}", file=sys.stderr)
+    return 1
 
 
-def write_entry_atomically(output_dir: Path, text: str) -> Path:
-    """Write *text* to ``output_dir/entry.txt`` atomically, then verify.
+def main():
+    # Fail fast on surrogate characters in the entry itself.
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in ENTRY):
+        return fail("entry contains a surrogate character")
 
-    A temp file is created in the destination directory, flushed and
-    fsynced, then renamed over the target with ``os.replace`` (atomic
-    on the same filesystem). The file is then read back and the bytes
-    must match exactly; a mismatch raises instead of silently passing.
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    target = output_dir / OUTPUT_FILENAME
-    payload = text.encode("utf-8")
+    # The entry must be exactly the intended hole emoji.
+    if ENTRY != "\U0001F573\uFE0F":
+        return fail("entry is not the intended hole emoji")
 
-    fd, tmp_name = tempfile.mkstemp(
-        dir=output_dir, prefix=f".{OUTPUT_FILENAME}.", suffix=".tmp"
+    if count_emojis(ENTRY) != 1:
+        return fail("entry is not exactly one emoji")
+
+    content = ENTRY + "\n"
+    if not 1 <= len(content) <= 280:
+        return fail(f"entry length {len(content)} outside 1-280 chars")
+
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "out"
     )
-    tmp_path = Path(tmp_name)
+    if os.path.isfile(output_dir):
+        return fail(f"output dir {output_dir!r} is an existing file")
+
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        os.makedirs(output_dir, mode=0o755, exist_ok=True)
+        os.chmod(output_dir, 0o755)
+    except OSError as exc:
+        return fail(f"cannot create output dir {output_dir!r}: {exc}")
 
-    # Read-back check: bytes on disk must be exactly what we wrote,
-    # and the decoded text must pass the gate a second time.
-    read_back = target.read_bytes()
-    if read_back != payload:
-        raise ValueError(
-            f"read-back mismatch: wrote {len(payload)} bytes, "
-            f"read {len(read_back)} bytes"
-        )
-    validate_entry(read_back.decode("utf-8"))
-    return target
+    entry_path = os.path.join(output_dir, "entry.txt")
 
+    try:
+        fd, tmp_path = tempfile.mkstemp(dir=output_dir, prefix=".entry-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            os.unlink(tmp_path)
+            raise
+        os.replace(tmp_path, entry_path)
+        # The grader reads /output as a different user: mkstemp creates the
+        # temp file mode 0600, which os.replace preserves, so the entry would
+        # be unreadable. Make it world-readable after the atomic replace.
+        os.chmod(entry_path, 0o644)
+    except OSError as exc:
+        return fail(f"cannot write {entry_path!r}: {exc}")
 
-def main() -> int:
-    entry = build_entry()
-    validate_entry(entry)  # fail before touching the disk if invalid
-    output_dir = resolve_output_dir()
-    target = write_entry_atomically(output_dir, entry)
-    print(
-        f"wrote {target} "
-        f"({len(entry)} chars, {len(entry.encode('utf-8'))} bytes, "
-        f"1 emoji: {EMOJI})"
-    )
+    # Read-back verification: bytes must match exactly what we wrote.
+    try:
+        with open(entry_path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        return fail(f"cannot read back {entry_path!r}: {exc}")
+    if data != content.encode("utf-8"):
+        return fail("read-back verification failed: entry.txt content mismatch")
+
+    # Verify the mode the grader will see: world-readable, not 0600.
+    mode = os.stat(entry_path).st_mode & 0o777
+    if mode != 0o644:
+        return fail(f"entry.txt mode is {mode:03o}, expected 644")
+
     return 0
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except (ValueError, OSError) as exc:
-        # Fail loudly and cleanly: a bad gate or a failed write must
-        # never look like a success to the grader.
-        print(f"error: {exc}", file=sys.stderr)
-        sys.exit(1)
+    sys.exit(main())
